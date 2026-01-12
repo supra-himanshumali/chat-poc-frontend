@@ -11,24 +11,10 @@ export default function ConnectWalletPage() {
 
   const handleConnect = async () => {
     try {
-      const { accounts, publicKey } = await connect();
+      const { accounts } = await connect();
 
       if (accounts && accounts.length > 0) {
-        const walletData = {
-          walletAddress: accounts[0],
-          publicIdentityKey: publicKey || "placeholder_key",
-        };
-        try {
-          const authResponse = await authenticateUser(
-            walletData.walletAddress,
-            walletData.publicIdentityKey
-          );
-          if (authResponse?.token) {
-            localStorage.setItem("auth_token", authResponse.token);
-          }
-        } catch (authError) {
-          console.error("authenticateUser failed:", authError);
-        }
+         // Authentication will happen in ChatProvider after unlocking
       }
     } catch (error) {
       console.error("Error connecting to wallet:", error);

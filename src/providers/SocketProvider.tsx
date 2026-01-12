@@ -22,7 +22,7 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
 
   useEffect(() => {
     const socketInstance = io(BACKEND_URL, {
-        transports: ["websocket"], // Use websocket only to avoid polling issues if any
+        transports: ["websocket"], 
     });
 
     socketInstance.on("connect", () => {

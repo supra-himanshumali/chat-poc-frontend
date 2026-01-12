@@ -5,8 +5,9 @@ import useSupraMultiWallet from '@/hooks/useSupraMultiWallet'
 
 interface WalletContextType {
   accounts: string[];
-  connect: () => Promise<{ accounts: string[]; publicKey: string }>;
+  connect: () => Promise<{ accounts: string[] }>;
   disconnect: () => Promise<void>;
+  signMessage: (message: string) => Promise<any>;
   isConnecting: boolean;
   isConnected: boolean;
 }

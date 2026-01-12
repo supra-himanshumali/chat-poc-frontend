@@ -2,7 +2,7 @@
 
 import React from 'react';
 import { useWallet } from '../../providers/WalletProvider';
-import { authenticateUser } from '../../api/WalletApi';
+
 
 interface WalletProps {
   isExpanded: boolean;
@@ -15,18 +15,10 @@ export default function Wallet({ isExpanded }: WalletProps) {
 
   const handleConnect = async () => { 
     try {
-        const { accounts, publicKey } = await connect();
+        const { accounts } = await connect();
         
         if (accounts && accounts.length > 0) {
-            const walletData = {
-                walletAddress: accounts[0],
-                publicIdentityKey: publicKey || "placeholder_key" 
-            }
-            try {
-                await authenticateUser(walletData.walletAddress, walletData.publicIdentityKey);
-            } catch (authError) {
-                console.error("authenticateUser failed:", authError);
-            }
+            // Authentication will happen in ChatProvider after unlocking
         }
     } catch (error) {
         console.error("Error connecting to wallet:", error);

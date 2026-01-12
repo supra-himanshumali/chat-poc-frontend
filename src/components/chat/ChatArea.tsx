@@ -22,7 +22,12 @@ export default function ChatArea() {
   const { accounts } = useWallet();
   const account = accounts[0];
   const { socket } = useSocket();
-  const { addChat, updateLastMessage } = useChat();
+  const { addChat, updateLastMessage, keyPair } = useChat();
+  
+  useEffect(() => {
+    console.log("ChatArea: keyPair status:", keyPair ? "Available" : "Missing");
+  }, [keyPair]);
+
   const searchParams = useSearchParams();
   const chatWith = searchParams.get("chatWith");
   
@@ -42,40 +47,105 @@ export default function ChatArea() {
     setMessages([]); 
     if (!socket || !account || !chatWith) return;
 
+    let isActive = true;
+
     addChat({
         walletAddress: chatWith,
         name: chatWith,
         avatar: `https://i.pravatar.cc/150?u=${chatWith}`
     });
 
-    const roomId = [account, chatWith].sort().join("_");
+    const roomId = [account.toLowerCase(), chatWith.toLowerCase()].sort().join("_");
     console.log("🔗 Joining Room:", roomId);
     console.log("👤 My Account:", account);
     console.log("💬 Chat With:", chatWith);
     
-    getMessages(roomId).then((history) => {
-        const formattedHistory = history.map((msg: any) => ({
-            id: msg.id,
-            sender: msg.sender,
-            content: msg.content,
-            time: new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            isMe: msg.sender === account,
-            avatar: msg.sender === account ? 'https://i.pravatar.cc/150?u=me' : 'https://i.pravatar.cc/150?u=a'
+    getMessages(roomId).then(async (history) => {
+        if (!isActive) return;
+        
+        const { deriveSharedSecret, decryptMessage } = await import('@/services/CryptoService');
+        const { getPublicKey } = await import('@/api/UserApi');
+
+        const formattedHistory = await Promise.all(history.map(async (msg: any) => {
+            let content = "Encrypted Message"; 
+            try {
+                if (msg.ciphertext && msg.iv && msg.tag) {
+                     if (keyPair) {
+                        const isMe = msg.sender.toLowerCase() === account.toLowerCase();
+                        // For history, we need the public key of the OTHER party.
+                        const otherUserForSecret = isMe ? chatWith : msg.sender;
+                        const userData = await getPublicKey(otherUserForSecret);
+                        
+                        if (userData && userData.publicKey) {
+                             const sharedSecret = deriveSharedSecret(keyPair.privateKey, userData.publicKey);
+                             // Reconstruct payload object expected by decryptMessage
+                             const payload = {
+                                 iv: msg.iv,
+                                 ciphertext: msg.ciphertext,
+                                 tag: msg.tag,
+                                 keyId: 'identity-v1',
+                                 sender: msg.sender,
+                                 recipient: isMe ? chatWith : account 
+                             };
+                             content = await decryptMessage(payload, sharedSecret);
+                        }
+                    }
+                }
+            } catch (e) {
+                console.error("Failed to decrypt history message", e);
+            }
+
+            return {
+                id: msg.id,
+                sender: msg.sender,
+                content: content,
+                time: new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                isMe: msg.sender === account,
+                avatar: msg.sender === account ? 'https://i.pravatar.cc/150?u=me' : 'https://i.pravatar.cc/150?u=a'
+            };
         }));
         setMessages(formattedHistory);
     });
 
     socket.emit("join_room", roomId);
 
-    const handleReceiveMessage = (message: any) => {
+    const handleReceiveMessage = async (message: any) => {
         console.log("Frontend received message:", message);
         
-        updateLastMessage(message.sender === account ? chatWith : message.sender, message.content);
+        let content = message.content; // Default to raw content if not encrypted (backward compat?)
+        
+        if (message.ciphertext) {
+            try {
+                if (keyPair) {
+                    const { deriveSharedSecret, decryptMessage } = await import('@/services/CryptoService');
+                    const { getPublicKey } = await import('@/api/UserApi');
+  
+                    const isMe = message.sender.toLowerCase() === account.toLowerCase();
+                    const otherUser = isMe ? message.recipient : message.sender;
+
+                    const userData = await getPublicKey(otherUser);
+                    console.log("🔍 DEBUG userData for", otherUser, ":", userData);
+                    
+                    if (userData && userData.publicKey) {
+                        console.log("🔍 DEBUG publicKey value:", userData.publicKey, "type:", typeof userData.publicKey);
+                        const sharedSecret = deriveSharedSecret(keyPair.privateKey, userData.publicKey);
+                        content = await decryptMessage(message, sharedSecret);
+                    } else {
+                        content = "Error: Public key not found for " + otherUser;
+                    }
+                } else {
+                    content = "Error: No private key to decrypt.";
+                }
+            } catch (e) {
+                console.error("Decryption failed:", e);
+                content = "Decryption Failed";
+            }
+        }
 
         setMessages((prev) => [...prev, {
             id: Date.now(),
             sender: message.sender,
-            content: message.content,
+            content: content,
             time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             isMe: message.sender === account,
             avatar: message.sender === account ? 'https://i.pravatar.cc/150?u=me' : 'https://i.pravatar.cc/150?u=a'
@@ -85,28 +155,64 @@ export default function ChatArea() {
     socket.on("receive_message", handleReceiveMessage);
 
     return () => {
+        isActive = false;
         socket.off("receive_message", handleReceiveMessage);
     };
-  }, [socket, account, chatWith]);
+  }, [socket, account, chatWith, keyPair]);
 
-  const sendMessage = () => {
+  const sendMessage = async () => {
     if (!inputMessage.trim() || !socket || !account || !chatWith) return;
+    
+    // Check if we have keys
+    if (!keyPair) {
+        console.error("No identity keys found. Cannot send encrypted message.");
+        return;
+    }
 
-    const roomId = [account, chatWith].sort().join("_");
-    const messageData = {
-        room: roomId,
-        message: {
-            sender: account,
-            content: inputMessage,
+    try {
+        // 1. Get Recipient Public Key
+        const { getPublicKey } = await import('@/api/UserApi');
+        const { verifySignature } = await import('@/services/CryptoService');
+        const userData = await getPublicKey(chatWith);
+        
+        if (!userData || !userData.publicKey || !userData.signature || !userData.walletPublicKey) {
+            console.error("Recipient public key, wallet public key, or signature not found.");
+            alert("Recipient has not set up E2E encryption yet or is missing identity proof.");
+            return;
         }
-    };
 
-    socket.emit("send_message", messageData);
-    
-    // Update last message immediately for sender
-    updateLastMessage(chatWith, inputMessage);
-    
-    setInputMessage("");
+        // Verify Recipient Identity using their wallet's Ed25519 public key
+        const expectedMessage = `Verify Chat Identity: ${userData.publicKey}`;
+        const isVerified = verifySignature(expectedMessage, userData.signature, userData.walletPublicKey);
+
+        if (!isVerified) {
+             console.error(`SECURITY ALERT: Recipient identity verification failed!`);
+             alert(`Security Alert: The recipient's identity could not be verified. Message NOT sent.`);
+             return;
+        }
+
+        const recipientPublicKey = userData.publicKey;
+
+        // 2. Encrypt
+        const { deriveSharedSecret, encryptMessage } = await import('@/services/CryptoService');
+        const sharedSecret = deriveSharedSecret(keyPair.privateKey, recipientPublicKey);
+        const encryptedPayload = await encryptMessage(inputMessage, sharedSecret, account, chatWith);
+
+        const roomId = [account.toLowerCase(), chatWith.toLowerCase()].sort().join("_");
+        const messageData = {
+            room: roomId,
+            message: encryptedPayload // Send the full payload object
+        };
+
+        socket.emit("send_message", messageData);
+        
+        // Update last message immediately for sender (store plaintext locally)
+        updateLastMessage(chatWith, inputMessage);
+        
+        setInputMessage("");
+    } catch (error) {
+        console.error("Error sending encrypted message:", error);
+    }
   };
 
   const handleKeyPress = (e: React.KeyboardEvent) => {
@@ -144,19 +250,29 @@ export default function ChatArea() {
       </div>
 
       <div className="flex-1 overflow-y-auto p-8 space-y-6 scrollbar-thin scrollbar-thumb-slate-700 scrollbar-track-transparent">
-        {messages.map((msg) => (
-          <div key={msg.id} className={`flex items-end gap-3 ${msg.isMe ? 'flex-row-reverse' : 'flex-row'}`}>
-            <img src={msg.avatar} alt={msg.sender} className="w-8 h-8 rounded-full mb-1" />
-            <div className={`max-w-[70%] p-4 rounded-2xl ${
-              msg.isMe 
-                ? 'bg-gradient-to-br from-indigo-600 to-violet-600 text-white rounded-br-none shadow-lg shadow-indigo-500/20' 
-                : 'bg-slate-800 text-slate-200 rounded-bl-none border border-slate-700/50'
-            }`}>
-              <p className="leading-relaxed">{msg.content}</p>
-              <span className={`text-xs mt-2 block ${msg.isMe ? 'text-indigo-200' : 'text-slate-500'}`}>{msg.time}</span>
+        {messages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center h-full text-slate-500">
+                <svg className="w-16 h-16 mb-4 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                </svg>
+                <p className="text-lg font-medium">No messages yet</p>
+                <p className="text-sm opacity-75">Start the conversation!</p>
             </div>
-          </div>
-        ))}
+        ) : (
+            messages.map((msg) => (
+            <div key={msg.id} className={`flex items-end gap-3 ${msg.isMe ? 'flex-row-reverse' : 'flex-row'}`}>
+                <img src={msg.avatar} alt={msg.sender} className="w-8 h-8 rounded-full mb-1" />
+                <div className={`max-w-[70%] p-4 rounded-2xl ${
+                msg.isMe 
+                    ? 'bg-gradient-to-br from-indigo-600 to-violet-600 text-white rounded-br-none shadow-lg shadow-indigo-500/20' 
+                    : 'bg-slate-800 text-slate-200 rounded-bl-none border border-slate-700/50'
+                }`}>
+                <p className="leading-relaxed">{msg.content}</p>
+                <span className={`text-xs mt-2 block ${msg.isMe ? 'text-indigo-200' : 'text-slate-500'}`}>{msg.time}</span>
+                </div>
+            </div>
+            ))
+        )}
         <div ref={messagesEndRef} />
       </div>
 
@@ -178,7 +294,13 @@ export default function ChatArea() {
           </button>
           <button 
             onClick={sendMessage}
-            className="p-3 bg-indigo-500 hover:bg-indigo-600 text-white rounded-xl transition-all shadow-lg shadow-indigo-500/25"
+            disabled={!keyPair}
+            className={`p-3 rounded-xl transition-all shadow-lg ${
+                keyPair 
+                ? 'bg-indigo-500 hover:bg-indigo-600 text-white shadow-indigo-500/25' 
+                : 'bg-slate-700 text-slate-500 cursor-not-allowed'
+            }`}
+            title={!keyPair ? "Waiting for encryption keys..." : "Send message"}
           >
             <svg className="w-5 h-5 transform rotate-90" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" /></svg>
           </button>
